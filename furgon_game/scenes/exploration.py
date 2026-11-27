@@ -28,23 +28,7 @@ import config as C
 from scenes.scene import Scene
 from utils.camera import Camera
 from utils.lighting import apply_darkness, draw_lamp_fixture
-
-
-class StreetPlayer:
-    """ГГ на улице (отдельный объект; синхронизация HP с интерьером — пробел дампа)."""
-
-    def __init__(self, x):
-        self.x = float(x)
-        self.y = float(C.STREET_GROUND_Y)   # ноги
-        self.w = 8
-        self.h = 18
-        self.hp = 100
-        self.facing = 1
-        self.speed = C.WALK_SPEED
-
-    @property
-    def rect(self):
-        return pygame.Rect(int(self.x - self.w // 2), int(self.y - self.h), self.w, self.h)
+from utils.hud import draw_bars, draw_ammo, draw_crosshair, draw_hurt_vignette, draw_message
 
 
 class StreetZombie:
@@ -84,7 +68,7 @@ class StreetZombie:
         self.x = max(4, min(C.STREET_WORLD_W - 4, self.x))
         self.attack_cd = max(0.0, self.attack_cd - dt)
         if self.attack_cd == 0 and abs(self.x - player.x) < 10:
-            player.hp = max(0, player.hp - C.ZOMBIE_DAMAGE)
+            player.take_damage(C.ZOMBIE_DAMAGE)
             self.attack_cd = C.ZOMBIE_ATTACK_COOLDOWN
 
 
@@ -100,7 +84,10 @@ class Loot:
 class StreetScene(Scene):
     def __init__(self, game):
         super().__init__(game, pixel=True)
-        self.player = StreetPlayer(x=C.VAN_X + 40)
+        # ЭТАП 1: единый Player из game (синхронный HP/стамина между сценами)
+        p = self.game.player
+        p.y = float(C.STREET_GROUND_Y)
+        self.player = p
         self.camera = Camera(C.PIXEL_W, C.PIXEL_H, C.STREET_WORLD_W, C.PIXEL_H)
 
         # --- персистентное состояние улицы ---
@@ -111,6 +98,7 @@ class StreetScene(Scene):
         self.message = "Fuchsbau. Найди код в Wohnblock, заправься, вернись к фургону."
         self.msg_t = 5.0
         self.van_left = False              # цель: вернуться к фургону после заправки
+        self.mouse_px = (C.PIXEL_W // 2, C.PIXEL_H // 2)
 
     # ---------- вспомогательное ----------
     def set_msg(self, text, t=3.5):
@@ -140,11 +128,16 @@ class StreetScene(Scene):
 
     # ---------- события ----------
     def handle_event(self, event):
+        if event.type == pygame.MOUSEMOTION:
+            self.mouse_px = self.game.to_internal(event.pos)
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 self.game.change_scene(self._make_menu())
             elif event.key == pygame.K_e:
                 self._interact()
+            elif event.key == pygame.K_r:
+                if self.player.start_reload(self.game.resource_manager.get("ammo")):
+                    self.set_msg("Перезарядка...")
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
             self._melee_stub()
 
@@ -191,11 +184,16 @@ class StreetScene(Scene):
             return
 
     def _melee_stub(self):
-        """ЗАГЛУШКА боя (дамп 13): ПКМ — ваншот зомби рядом."""
+        """ЗАГЛУШКА боя: удар теперь стоит стамины (механика TFS),
+        но урон всё ещё ваншот (полный бой — следующий этап)."""
+        if not self.player.try_melee():
+            if self.player.exhausted:
+                self.set_msg("Слишком измотан для удара!")
+            return
         for z in self.zombies:
             if z.alive and abs(z.x - self.player.x) < 26:
                 z.alive = False
-                self.set_msg("Зомби валится (времянка: бой ещё не реализован).")
+                self.set_msg("Удар! Зомби валится.")
                 return
 
     # ---------- обновление ----------
@@ -206,13 +204,19 @@ class StreetScene(Scene):
             vx -= 1
         if keys[pygame.K_d] or keys[pygame.K_RIGHT]:
             vx += 1
+        sprint = bool(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT])
+        p = self.player
         if vx != 0:
-            self.player.facing = vx
-            self.player.x += vx * self.player.speed * dt
-            self.player.x = max(4, min(C.STREET_WORLD_W - 4, self.player.x))
+            p.facing = vx
+            p.x += vx * p.speed_for(sprint) * dt
+            p.x = max(4, min(C.STREET_WORLD_W - 4, p.x))
+        p.update_stamina(dt, moving=vx != 0, sprinting=sprint)
+        p.update_timers(dt, self.game.resource_manager)
 
         for z in self.zombies:
-            z.update(dt, self.player)
+            z.update(dt, p)
+        if p.hp <= 0:
+            self.set_msg("Вы погибли... (экран смерти — TODO)")
 
         self.msg_t = max(0.0, self.msg_t - dt)
         self.camera.follow(self.player.x, C.PIXEL_H / 2)
@@ -223,10 +227,11 @@ class StreetScene(Scene):
         cam = self.camera
         gx = C.STREET_GROUND_Y
 
-        # небо — три полосы
+        # небо — три полосы + дымка горизонта (приём TFS)
         buf.fill(C.SKY_BOT)
         pygame.draw.rect(buf, C.SKY_TOP, (0, 0, C.PIXEL_W, 90))
-        pygame.draw.rect(buf, C.SKY_MID, (0, 90, C.PIXEL_W, 60))
+        pygame.draw.rect(buf, C.SKY_MID, (0, 90, C.PIXEL_W, 42))
+        pygame.draw.rect(buf, C.HAZE, (0, 132, C.PIXEL_W, 26))
 
         # дальние силуэты крыш (параллакс 0.4)
         off = int(cam.x * 0.4)
@@ -261,10 +266,14 @@ class StreetScene(Scene):
                     pygame.draw.rect(buf, (90, 84, 60), (sx - 3, gx - 6, 6, 6))
                     pygame.draw.rect(buf, (140, 130, 90), (sx - 3, gx - 6, 6, 2))
 
-        # зомби
+        # зомби (+ лужи чёрной крови у мёртвых — канон «Schwarzes Gold»)
         for z in self.zombies:
             if z.alive:
                 self._draw_zombie(buf, z, cam)
+            else:
+                sx = cam.apply_x(z.x)
+                pygame.draw.rect(buf, C.BLOOD_RUB, (sx - 6, gy - 2, 12, 2))
+                pygame.draw.rect(buf, C.BLOOD, (sx - 3, gy - 1, 7, 1))
 
         # ГГ
         self._draw_player(buf, cam)
@@ -283,9 +292,11 @@ class StreetScene(Scene):
         for (sx, sy) in lamp_screen:
             draw_lamp_fixture(buf, sx, sy)
 
+        # виньетка урона (TFS-подобная реакция на урон)
+        draw_hurt_vignette(buf, self.player.hurt_flash)
+
         # HUD поверх (не затемняется)
         self._draw_hud(buf)
-        surface.blit(buf, (0, 0)) if not self.pixel else None  # буфер выведет main
 
     # -----_piece-рендер_-----
     def _draw_van(self, buf, vx, gy):
@@ -293,10 +304,11 @@ class StreetScene(Scene):
             return
         body = pygame.Rect(vx, gy - 22, 40, 18)
         pygame.draw.rect(buf, C.VAN_COLOR, body)
-        pygame.draw.rect(buf, (44, 47, 44), (vx + 26, gy - 20, 12, 10))   # кабина
-        pygame.draw.rect(buf, (20, 22, 26), (vx + 28, gy - 19, 8, 6))     # стекло
-        pygame.draw.circle(buf, (14, 14, 16), (vx + 8, gy), 4)
-        pygame.draw.circle(buf, (14, 14, 16), (vx + 32, gy), 4)
+        pygame.draw.rect(buf, C.VAN_SHADE, (vx, gy - 8, 40, 4))           # тень корпуса
+        pygame.draw.rect(buf, C.VAN_SHADE, (vx + 26, gy - 20, 12, 10))    # кабина
+        pygame.draw.rect(buf, (16, 18, 22), (vx + 28, gy - 19, 8, 6))     # стекло
+        pygame.draw.circle(buf, (10, 10, 12), (vx + 8, gy), 4)
+        pygame.draw.circle(buf, (10, 10, 12), (vx + 32, gy), 4)
         if self.van_left and not self.station_used:
             pass
         hint = self.game.font_px.render("E", True, C.UI_TEXT)
@@ -310,14 +322,16 @@ class StreetScene(Scene):
         height = 90 if b["layout"] == "multi" else 55
         wall = pygame.Rect(x1, gy - height, x2 - x1, height)
         pygame.draw.rect(buf, C.WALL, wall)
-        pygame.draw.rect(buf, (28, 30, 36), wall, 1)
+        pygame.draw.rect(buf, C.WALL_TRIM, wall, 1)
+        # крыша-карниз силуэтом темнее (силуэт как в TFS)
+        pygame.draw.rect(buf, C.MIDPLAN, (x1 - 1, gy - height - 2, x2 - x1 + 2, 3))
         # окна
         for row in range(height // 18):
             for col in range(max(1, (x2 - x1) // 22)):
                 wx = x1 + 6 + col * 22
                 wy = gy - height + 8 + row * 18
                 if wy < gy - 14:
-                    pygame.draw.rect(buf, (16, 18, 24), (wx, wy, 8, 10))
+                    pygame.draw.rect(buf, C.WINDOW_DARK, (wx, wy, 8, 10))
         # дверь
         dx = cam.apply_x(b["door"])
         door = pygame.Rect(dx - 5, gy - 16, 10, 16)
@@ -360,31 +374,36 @@ class StreetScene(Scene):
     def _draw_zombie(self, buf, z, cam):
         sx = cam.apply_x(z.x)
         r = pygame.Rect(sx - z.w // 2, int(z.y) - z.h, z.w, z.h)
-        pygame.draw.rect(buf, C.ZOMBIE, r)
+        pygame.draw.rect(buf, C.ZOMBIE_FAT if z.fat else C.ZOMBIE, r)
+        if z.fat:  # горб толстяка — читаемый силуэт
+            pygame.draw.rect(buf, C.ZOMBIE_FAT, (r.x - 2, r.y + 3, z.w + 4, 8))
         # горб/руки — угроза через угловатость
         pygame.draw.line(buf, C.ZOMBIE, (r.x + (z.w if z.dx >= 0 else 0), r.y + 6),
                          (r.x + (z.w if z.dx >= 0 else 0) + z.dx * 5, r.y + 10), 2)
 
     def _draw_hud(self, buf):
         f = self.game.font_px
-        # статус фургона
+        p = self.player
+        rm = self.game.resource_manager
         v = self.game.van
-        pygame.draw.rect(buf, (10, 11, 13), (0, 0, 120, 26))
-        buf.blit(f.render(f"HP {v.hp:.0f}  FUEL {v.fuel:.0f}", True, C.UI_TEXT), (4, 2))
-        code = "КОД" if self.game.resource_manager.has_fuel_code else "--"
-        buf.blit(f.render(f"Kod:{code} Ammo:{self.game.resource_manager.get('ammo')}",
-                          True, C.CODE_COLOR), (4, 14))
+
+        # верхняя слева: мини-статус фургона (в духе TFS — компактно, без рамок)
+        pygame.draw.rect(buf, (10, 11, 13), (0, 0, 118, 24))
+        buf.blit(f.render(f"FURGON HP {v.hp:.0f}  FUEL {v.fuel:.0f}", True, C.UI_TEXT), (4, 2))
+        code = "КОД" if rm.has_fuel_code else "--"
+        buf.blit(f.render(f"Kod:{code}", True, C.CODE_COLOR), (4, 13))
+
+        # нижние полоски HP/stamina (как в The Final Station)
+        draw_bars(buf, f, p.hp, p.hp_max, p.stamina, C.STAMINA_MAX)
+        # счётчик патронов «маг / склад»
+        draw_ammo(buf, f, p.mag, rm.get("ammo"), reloading=p.reloading)
+        # перекрестие за мышью
+        draw_crosshair(buf, self.mouse_px)
         # подсказка управления
         hint = f.render(C.HINT_STREET, True, C.UI_DIM)
-        buf.blit(hint, (4, C.PIXEL_H - 12))
-        # сообщение
-        if self.msg_t > 0:
-            m = f.render(self.message, True, C.WHITE)
-            rect = m.get_rect(center=(C.PIXEL_W // 2, 36))
-            bg = pygame.Surface((rect.w + 8, rect.h + 4), pygame.SRCALPHA)
-            bg.fill((0, 0, 0, 160))
-            buf.blit(bg, (rect.x - 4, rect.y - 2))
-            buf.blit(m, rect)
+        buf.blit(hint, (C.PIXEL_W // 2 - hint.get_width() // 2, C.PIXEL_H - 12))
+        # центральное сообщение
+        draw_message(buf, f, self.message, self.msg_t)
 
 
 def door_color(open_):

@@ -21,22 +21,7 @@ import config as C
 from scenes.scene import Scene
 from utils.camera import Camera
 from utils.lighting import apply_darkness, draw_lamp_fixture
-
-
-class InteriorPlayer:
-    def __init__(self, x, floor_y):
-        self.x = float(x)
-        self.y = float(floor_y)          # позиция ног
-        self.vy = 0.0
-        self.w = 8
-        self.h = 18
-        self.hp = 100
-        self.on_stairs = False
-        self.speed = C.WALK_SPEED
-
-    @property
-    def rect(self):
-        return pygame.Rect(int(self.x - self.w // 2), int(self.y - self.h), self.w, self.h)
+from utils.hud import draw_bars, draw_ammo, draw_crosshair, draw_hurt_vignette, draw_message
 
 
 class InteriorZombie:
@@ -68,7 +53,7 @@ class InteriorZombie:
         self.x = max(6, min(scene.world_w - 6, self.x))
         self.attack_cd = max(0.0, self.attack_cd - dt)
         if self.attack_cd == 0 and abs(self.x - player.x) < 9 and abs(self.y - player.y) < 6:
-            player.hp = max(0, player.hp - C.ZOMBIE_DAMAGE)
+            player.take_damage(C.ZOMBIE_DAMAGE)
             self.attack_cd = C.ZOMBIE_ATTACK_COOLDOWN
 
 
@@ -86,7 +71,12 @@ class InteriorScene(Scene):
         self.exit_x = L["exit_x"]
 
         bottom_y = self.floors[-1]
-        self.player = InteriorPlayer(x=self.exit_x + 14, floor_y=bottom_y)
+        # ЭТАП 1: единый Player из game — HP/стамина переносятся на улицу
+        p = self.game.player
+        p.x = float(self.exit_x + 14)
+        p.y = float(bottom_y)
+        p.vy = 0.0
+        self.player = p
         self.camera = Camera(C.PIXEL_W, C.PIXEL_H, max(self.world_w, C.PIXEL_W), C.PIXEL_H)
 
         # содержимое
@@ -101,6 +91,7 @@ class InteriorScene(Scene):
 
         self.message = ""
         self.msg_t = 0.0
+        self.mouse_px = (C.PIXEL_W // 2, C.PIXEL_H // 2)
 
     # ---------- помощники ----------
     def set_msg(self, text, t=3.5):
@@ -139,11 +130,16 @@ class InteriorScene(Scene):
 
     # ---------- события ----------
     def handle_event(self, event):
+        if event.type == pygame.MOUSEMOTION:
+            self.mouse_px = self.game.to_internal(event.pos)
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
                 self.game.return_to_street()
             elif event.key == pygame.K_e:
                 self._interact()
+            elif event.key == pygame.K_r:
+                if self.player.start_reload(self.game.resource_manager.get("ammo")):
+                    self.set_msg("Перезарядка...")
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
             self._melee_stub()
 
@@ -166,10 +162,15 @@ class InteriorScene(Scene):
             self.set_msg("Ничего интересного.")
 
     def _melee_stub(self):
+        """Удар стоит стамины (механика TFS); урон пока ваншот (бой — след. этап)."""
+        if not self.player.try_melee():
+            if self.player.exhausted:
+                self.set_msg("Слишком измотан для удара!")
+            return
         for z in self.zombies:
             if z.alive and abs(z.x - self.player.x) < 26 and abs(z.y - self.player.y) < 24:
                 z.alive = False
-                self.set_msg("Зомби валится (времянка: бой ещё не реализован).")
+                self.set_msg("Удар! Зомби валится.")
                 return
 
     # ---------- физика / обновление ----------
@@ -185,7 +186,23 @@ class InteriorScene(Scene):
         down = keys[pygame.K_s] or keys[pygame.K_DOWN]
 
         stair = self.on_stair()
-        p.on_stairs = bool(stair)
+        if stair is None:
+            # «захват» лестницы: если стоим на платформе в начале/конце
+            # пролёта и жмём вверх/вниз — встаём на лестницу (иначе с
+            # платформы на лестницу не попасть: ноги точно на fy).
+            up0 = keys[pygame.K_w] or keys[pygame.K_UP]
+            down0 = keys[pygame.K_s] or keys[pygame.K_DOWN]
+            for (sx, sy1, sy2) in self.stairs:
+                if abs(self.player.x - sx) < 7:
+                    if up0 and abs(self.player.y - sy2) < 2.5:
+                        stair = (sx, sy1, sy2); break
+                    if down0 and abs(self.player.y - sy1) < 2.5:
+                        stair = (sx, sy1, sy2); break
+
+        sprint = bool(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]) and not stair
+        spd = p.speed_for(sprint)
+        p.update_stamina(dt, moving=(vx != 0) or (stair and (up or down)), sprinting=sprint)
+        p.update_timers(dt, self.game.resource_manager)
 
         if stair and (up or down):
             # режим лестницы: отключаем гравитацию
@@ -195,9 +212,11 @@ class InteriorScene(Scene):
             if sy1 - 1 <= ny <= sy2 + 1:
                 p.y = ny
                 p.vy = 0.0
+                if p.y < sy1 + 0.4:
+                    p.y = sy1      # точная стыковка с верхней платформой
             p.x = stair[0]
         else:
-            p.x += vx * p.speed * dt
+            p.x += vx * spd * dt
             p.x = max(5, min(self.world_w - 5, p.x))
             # спрыг с платформы вниз (проём есть только на лестницах — без прыжков)
             support = self.floor_at(p.x, p.y)
@@ -229,15 +248,16 @@ class InteriorScene(Scene):
         cam = self.camera
         L = self.L
 
-        # фон помещения
-        buf.fill((20, 21, 26))
+        # фон помещения (палитра TFS: глухие тёмные стены)
+        buf.fill((14, 15, 19))
         pygame.draw.rect(buf, C.WALL, (cam.apply_x(0), 0, self.world_w, C.PIXEL_H))
-        pygame.draw.rect(buf, (26, 28, 34), (cam.apply_x(0) + 2, 2, self.world_w - 4, C.PIXEL_H - 4))
+        pygame.draw.rect(buf, C.WALL_TRIM, (cam.apply_x(0) + 2, 2, self.world_w - 4, C.PIXEL_H - 4))
 
         # этажи-платформы
         fx0 = cam.apply_x(0)
         for fy in self.floors:
-            pygame.draw.rect(buf, (52, 54, 60), (fx0, fy, self.world_w, 3))
+            pygame.draw.rect(buf, (44, 46, 52), (fx0, fy, self.world_w, 3))
+            pygame.draw.rect(buf, (20, 21, 25), (fx0, fy + 3, self.world_w, 1))
         # стены по краям
         pygame.draw.rect(buf, (16, 17, 21), (fx0 - 2, 0, 4, C.PIXEL_H))
         pygame.draw.rect(buf, (16, 17, 21), (fx0 + self.world_w - 2, 0, 4, C.PIXEL_H))
@@ -270,6 +290,13 @@ class InteriorScene(Scene):
                 pygame.draw.rect(buf, (90, 84, 60), (sx - 3, int(l["y"]) - 6, 6, 6))
                 pygame.draw.rect(buf, (140, 130, 90), (sx - 3, int(l["y"]) - 6, 6, 2))
 
+        # следы чёрной крови убитых (канон лора)
+        for z in self.zombies:
+            if not z.alive:
+                sx = cam.apply_x(z.x)
+                pygame.draw.rect(buf, C.BLOOD_RUB, (sx - 5, int(z.y) - 2, 10, 2))
+                pygame.draw.rect(buf, C.BLOOD, (sx - 3, int(z.y) - 1, 6, 1))
+
         # зомби
         for z in self.zombies:
             if z.alive:
@@ -301,18 +328,15 @@ class InteriorScene(Scene):
         for (sx, ly) in lamp_screen:
             draw_lamp_fixture(buf, sx, ly)
 
-        # HUD
+        # виньетка урона + HUD в стиле TFS
+        draw_hurt_vignette(buf, p.hurt_flash)
         f = self.game.font_px
-        pygame.draw.rect(buf, (10, 11, 13), (0, 0, 130, 26))
-        hpcol = C.GOOD if p.hp > 40 else C.DANGER
-        buf.blit(f.render(f"HP {p.hp:.0f}", True, hpcol), (4, 2))
+        pygame.draw.rect(buf, (10, 11, 13), (0, 0, 130, 14))
         code = "КОД" if self.game.resource_manager.has_fuel_code else ("нет" if self.code_pos else "-")
-        buf.blit(f.render(f"{self.layout_name}  Kod:{code}", True, C.CODE_COLOR), (4, 14))
-        buf.blit(f.render(C.HINT_INTERIOR, True, C.UI_DIM), (4, C.PIXEL_H - 12))
-        if self.msg_t > 0:
-            m = f.render(self.message, True, C.WHITE)
-            rect = m.get_rect(center=(C.PIXEL_W // 2, 36))
-            bg = pygame.Surface((rect.w + 8, rect.h + 4), pygame.SRCALPHA)
-            bg.fill((0, 0, 0, 170))
-            buf.blit(bg, (rect.x - 4, rect.y - 2))
-            buf.blit(m, rect)
+        buf.blit(f.render(f"{self.layout_name}  Kod:{code}", True, C.CODE_COLOR), (4, 2))
+        draw_bars(buf, f, p.hp, p.hp_max, p.stamina, C.STAMINA_MAX)
+        draw_ammo(buf, f, p.mag, self.game.resource_manager.get("ammo"), reloading=p.reloading)
+        draw_crosshair(buf, self.mouse_px)
+        buf.blit(f.render(C.HINT_INTERIOR, True, C.UI_DIM),
+                 (C.PIXEL_W // 2 - 120, C.PIXEL_H - 12))
+        draw_message(buf, f, self.message, self.msg_t)

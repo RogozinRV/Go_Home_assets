@@ -27,12 +27,26 @@ class Game:
 
         # Офскрин для пиксель-сцен
         self.buffer = pygame.Surface((C.PIXEL_W, C.PIXEL_H))
+        # ЭТАП 1 (стиль The Final Station): предрасчитанные оверлеи —
+        # холодный color-grading + виньетка по углам. Накладываются на
+        # каждую пиксель-сцену перед апскейлом.
+        self.grade = pygame.Surface((C.PIXEL_W, C.PIXEL_H), pygame.SRCALPHA)
+        self.grade.fill((24, 30, 46, 22))                 # синеватый grading
+        self.vignette = pygame.Surface((C.PIXEL_W, C.PIXEL_H), pygame.SRCALPHA)
+        for i in range(28):                               # мягкие тёмные края
+            a = int(7 * (1 - i / 28.0) ** 2)
+            r = pygame.Rect(i // 2, i // 2, C.PIXEL_W - i, C.PIXEL_H - i)
+            pygame.draw.rect(self.vignette, (0, 0, 0, a), r, 1)
 
         # Глобальное состояние
         from systems.resource_manager import ResourceManager
         from entities.van import Van
+        from entities.player import Player
         self.resource_manager = ResourceManager()
         self.van = Van()
+        # ЭТАП 1: единый Player — HP/стамина синхронны между сценами
+        # (закрыт пробел дампа 13 про рассинхрон HP).
+        self.player = Player(x=C.VAN_X + 40, y=C.STREET_GROUND_Y)
 
         # Кэш уличной сцены (персистентность лута/зомби улицы)
         self.street_scene = None
@@ -65,9 +79,15 @@ class Game:
         iy = (my - C.OFFSET_Y) // C.SCALE
         return (max(0, min(C.PIXEL_W - 1, ix)), max(0, min(C.PIXEL_H - 1, iy)))
 
+    def post_fx(self):
+        """Пост-обработка пиксель-буфера: grading + виньетка (стиль TFS)."""
+        self.buffer.blit(self.grade, (0, 0))
+        self.buffer.blit(self.vignette, (0, 0))
+
     def flip(self):
         """Апскейл буфера в окно (для pixel-сцен) либо ничего (прямой рендер)."""
         if self.scene is not None and self.scene.pixel:
+            self.post_fx()
             scaled = pygame.transform.scale_by(self.buffer, C.SCALE)
             self.screen.fill(C.BLACK)
             self.screen.blit(scaled, (C.OFFSET_X, C.OFFSET_Y))
