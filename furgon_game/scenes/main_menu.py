@@ -18,17 +18,20 @@ class MainMenuScene(Scene):
         self.sub_font = pygame.font.SysFont("consolas", 20)
         self.hint_font = pygame.font.SysFont("consolas", 16)
         self.blink_t = 0.0
-        # выбор карты из data/levels.py (стрелки ↑/↓) — демо data-driven:
+        # выбор карты из data/room_levels.py (стрелки ↑/↓) — демо data-driven:
         # новые уровни появляются в меню автоматически
-        from data.levels import LEVELS
-        self.level_ids = list(LEVELS.keys())
+        from data.room_levels import ROOM_LEVELS, validate_level
+        self.level_ids = list(ROOM_LEVELS.keys())
+        for lid in self.level_ids:                 # целостность связей при загрузке
+            validate_level(ROOM_LEVELS[lid])
         self.sel = 0
 
     def handle_event(self, event):
         if event.type == pygame.KEYDOWN:
             if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
-                from scenes.exploration import StreetScene
-                self.game.change_scene(StreetScene(self.game, self.level_ids[self.sel]))
+                # ЕДИНАЯ СЦЕНА ЛОКАЦИИ (интерьеры вписаны в мир, TFS 1-в-1)
+                from scenes.location import LevelScene
+                self.game.change_scene(LevelScene(self.game, self.level_ids[self.sel]))
             elif event.key in (pygame.K_UP, pygame.K_w):
                 self.sel = (self.sel - 1) % len(self.level_ids)
             elif event.key in (pygame.K_DOWN, pygame.K_s):
@@ -55,11 +58,11 @@ class MainMenuScene(Scene):
         cx = surface.get_width() // 2
         surface.blit(title, title.get_rect(center=(cx, 240)))
         surface.blit(sub, sub.get_rect(center=(cx, 290)))
-        # список карт (data-driven: берётся из data/levels.LEVELS)
-        from data.levels import LEVELS
+        # список карт (data-driven: берётся из data/room_levels.ROOM_LEVELS)
+        from data.room_levels import ROOM_LEVELS
         y = 350
         for i, lid in enumerate(self.level_ids):
-            lv = LEVELS[lid]
+            lv = ROOM_LEVELS[lid]
             mark = "▶" if i == self.sel else " "
             line = self.hint_font.render(
                 f"{mark} {lv['name']}  [{lv['kind']}]  риск {int(lv['risk']*100)}%",
