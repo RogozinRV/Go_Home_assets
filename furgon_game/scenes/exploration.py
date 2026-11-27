@@ -99,8 +99,11 @@ class StreetScene(Scene):
         self.gas = S.get("gas_station")         # может быть None
 
         # ЭТАП 1: единый Player из game (синхронный HP/стамина между сценами)
+        # ЭТАП «TFS-стыковка»: позиция восстанавливается из якоря world_* —
+        # после выхода из здания игрок оказывается ровно там, где вошёл
+        # (или у двери здания, если вышел через другой выход), а не сбрасывается.
         p = self.game.player
-        p.y = float(self.ground_y)
+        p.place_in_street(self.ground_y, self.world_w)
         self.player = p
         self.camera = Camera(C.PIXEL_W, C.PIXEL_H, self.world_w, C.PIXEL_H)
 
@@ -201,9 +204,13 @@ class StreetScene(Scene):
         if bi is not None:
             b = self.S["buildings"][bi]
             self.doors_open[bi] = True     # открытие двери (E) проявляет зону
+            # TFS-стыковка: запоминаем точку входа в уличных координатах;
+            # при выходе из интерьера игрок вернётся ровно сюда.
+            self.player.set_world_anchor(self.player.x, self.ground_y)
             self.game.street_scene = self  # кэш улицы для возврата из интерьера
             from scenes.interior import InteriorScene
-            self.game.change_scene(InteriorScene(self.game, b["layout"], self.level))
+            self.game.change_scene(InteriorScene(self.game, b["layout"], self.level,
+                                                 door_world_x=b["door"]))
             return
         # 4) колонка заправки
         if self.near_pump():

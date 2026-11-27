@@ -72,9 +72,11 @@ class InteriorZombie:
 
 
 class InteriorScene(Scene):
-    def __init__(self, game, layout_name, level=None):
+    def __init__(self, game, layout_name, level=None, door_world_x=None):
         super().__init__(game, pixel=True)
         self.layout_name = layout_name
+        # TFS-стыковка: уличная x-координата двери здания (для возврата).
+        self.door_world_x = door_world_x
         # data-driven: сначала ищем layout в текущем уровне, потом в config
         lvl = level if level is not None else getattr(game, "level", None)
         L = resolve_layout(layout_name, lvl)
@@ -179,7 +181,8 @@ class InteriorScene(Scene):
             self.mouse_px = self.game.to_internal(event.pos)
         if event.type == pygame.KEYDOWN:
             if event.key == pygame.K_ESCAPE:
-                self.game.return_to_street()
+                # выход через меню паузы = выход из здания (TFS-стыковка)
+                self._leave_building()
             elif event.key == pygame.K_e:
                 self._interact()
             elif event.key == pygame.K_r:
@@ -188,10 +191,19 @@ class InteriorScene(Scene):
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
             self._melee_stub()
 
+    def _leave_building(self):
+        """TFS-стыковка при выходе: якорь в уличных координатах ставится
+        на дверь здания, к которой игрок вошёл. Улица восстановит позицию
+        и высоту из якоря — баг «высота не меняется после выхода» закрыт."""
+        anchor_x = self.door_world_x if self.door_world_x is not None \
+            else self.player.world_x
+        self.player.set_world_anchor(anchor_x, self.player.world_y)
+        self.game.return_to_street()
+
     def _interact(self):
         # выход из здания
         if self.near_exit():
-            self.game.return_to_street()
+            self._leave_building()
             return
         kind, obj = self.near_interactable()
         rm = self.game.resource_manager
