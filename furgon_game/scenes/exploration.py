@@ -26,6 +26,7 @@ import pygame
 import config as C
 from data.levels import get_level
 from scenes.scene import Scene
+from entities.zombie import BulletManager
 from utils.camera import Camera
 from utils.lighting import apply_darkness, draw_lamp_fixture
 from utils.hud import draw_bars, draw_ammo, draw_crosshair, draw_hurt_vignette, draw_message
@@ -38,6 +39,7 @@ class StreetZombie:
         self.fat = fat
         self.hp = C.ZOMBIE_HP_FAT if fat else C.ZOMBIE_HP_NORMAL
         self.alive = True
+        self.hit_flash = 0.0         # вспышка от попадания пули (бой TFS)
         self.jitter_t = random.uniform(0, C.ZOMBIE_JITTER_PERIOD)
         self.dx = 0
         self.speed = 22 if not fat else 15
@@ -67,6 +69,7 @@ class StreetZombie:
         self.x += self.dx * self.speed * dt
         self.x = max(4, min(world_w - 4, self.x))
         self.attack_cd = max(0.0, self.attack_cd - dt)
+        self.hit_flash = max(0.0, self.hit_flash - dt)
         if self.attack_cd == 0 and abs(self.x - player.x) < 10:
             player.take_damage(C.ZOMBIE_DAMAGE)
             self.attack_cd = C.ZOMBIE_ATTACK_COOLDOWN
@@ -113,6 +116,9 @@ class StreetScene(Scene):
         self.zombies = [StreetZombie(x, fat, self.ground_y)
                         for (x, fat) in S["zombies"]]
         self.station_used = False          # заправка одноразовая
+        self.bullets = BulletManager()     # бой TFS: пули ЛКМ
+        self.shoot_cd = 0.0                # кулдаун выстрела
+        self.muzzle_t = 0.0                # вспышка дула
         self.message = S.get("intro", self.level["name"])
         self.msg_t = 5.0
         self.objective_done = False        # цепочка целей выполнена
@@ -174,8 +180,38 @@ class StreetScene(Scene):
             elif event.key == pygame.K_r:
                 if self.player.start_reload(self.game.resource_manager.get("ammo")):
                     self.set_msg("Перезарядка...")
+        elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+            self._shoot()          # ЛКМ — выстрел в сторону курсора (бой TFS)
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 3:
             self._melee_stub()
+
+    # ---------- бой (стиль The Final Station) ----------
+    def _muzzle_world(self):
+        """Точка дула в мировых координатах: грудь игрока + чуть вперёд."""
+        p = self.player
+        return (p.x + p.facing * 4, p.y - p.h + 7)
+
+    def _aim_dir_world(self):
+        """Направление от дула к курсору (курсор в экранных px буфера)."""
+        mx, my = self.mouse_px
+        bx, by = self._muzzle_world()
+        sx = self.camera.apply_x(bx)
+        return (mx - sx, my - by)
+
+    def _shoot(self):
+        if self.shoot_cd > 0 or not self.player.alive:
+            return
+        if self.player.reloading:
+            return
+        if self.player.mag <= 0:
+            self.set_msg("Пусто! R — перезарядка.")
+            return
+        if self.player.shoot():
+            dx, dy = self._aim_dir_world()
+            bx, by = self._muzzle_world()
+            self.bullets.spawn(bx, by, dx, dy)
+            self.shoot_cd = C.SHOOT_COOLDOWN
+            self.muzzle_t = C.MUZZLE_FLASH_T
 
     def _make_menu(self):
         from scenes.main_menu import MainMenuScene
