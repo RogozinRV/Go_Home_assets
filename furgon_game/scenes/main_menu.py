@@ -18,12 +18,21 @@ class MainMenuScene(Scene):
         self.sub_font = pygame.font.SysFont("consolas", 20)
         self.hint_font = pygame.font.SysFont("consolas", 16)
         self.blink_t = 0.0
+        # выбор карты из data/levels.py (стрелки ↑/↓) — демо data-driven:
+        # новые уровни появляются в меню автоматически
+        from data.levels import LEVELS
+        self.level_ids = list(LEVELS.keys())
+        self.sel = 0
 
     def handle_event(self, event):
         if event.type == pygame.KEYDOWN:
             if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
                 from scenes.exploration import StreetScene
-                self.game.change_scene(StreetScene(self.game))
+                self.game.change_scene(StreetScene(self.game, self.level_ids[self.sel]))
+            elif event.key in (pygame.K_UP, pygame.K_w):
+                self.sel = (self.sel - 1) % len(self.level_ids)
+            elif event.key in (pygame.K_DOWN, pygame.K_s):
+                self.sel = (self.sel + 1) % len(self.level_ids)
             elif event.key == pygame.K_ESCAPE:
                 pygame.quit()
                 raise SystemExit
@@ -41,10 +50,22 @@ class MainMenuScene(Scene):
 
         title = self.title_font.render("FURGON", True, C.UI_TEXT)
         sub = self.sub_font.render("SCHWARZES GOLD", True, C.UI_DIM)
-        hint = self.hint_font.render(C.HINT_MENU, True, C.UI_TEXT)
+        hint = self.hint_font.render("ENTER — вылазка · ↑/↓ — выбор карты · ESC — выход",
+                                     True, C.UI_TEXT)
         cx = surface.get_width() // 2
-        surface.blit(title, title.get_rect(center=(cx, 280)))
-        surface.blit(sub, sub.get_rect(center=(cx, 330)))
+        surface.blit(title, title.get_rect(center=(cx, 240)))
+        surface.blit(sub, sub.get_rect(center=(cx, 290)))
+        # список карт (data-driven: берётся из data/levels.LEVELS)
+        from data.levels import LEVELS
+        y = 350
+        for i, lid in enumerate(self.level_ids):
+            lv = LEVELS[lid]
+            mark = "▶" if i == self.sel else " "
+            line = self.hint_font.render(
+                f"{mark} {lv['name']}  [{lv['kind']}]  риск {int(lv['risk']*100)}%",
+                True, C.WHITE if i == self.sel else C.UI_DIM)
+            surface.blit(line, line.get_rect(center=(cx, y)))
+            y += 26
         # мигающая подсказка
         if int(self.blink_t * 2) % 2 == 0:
-            surface.blit(hint, hint.get_rect(center=(cx, 430)))
+            surface.blit(hint, hint.get_rect(center=(cx, y + 24)))

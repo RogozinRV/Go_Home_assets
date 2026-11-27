@@ -1,14 +1,27 @@
 # -*- coding: utf-8 -*-
 """
-interior.py — интерьеры зданий Fuchsbau (пиксель-сцена, вертикальный
-платформер по скетчам пользователя, дамп раздел 10).
+interior.py — интерьеры зданий (пиксель-сцена, вертикальный платформер).
+
+Data-driven: layout берётся из data/levels.resolve_layout() — либо из
+config.INTERIOR_LAYOUTS, либо прямо из словаря уровня level["interiors"].
+Новая карта добавляется данными, без правок этого файла.
 
  - гравитация GRAVITY=320, подъём CLIMB_SPEED=60, ход WALK_SPEED=80;
  - этажи-платформы с проёмами под лестницы, стены по краям;
- - layout multi: код заправки на верхнем этаже (30,60);
  - выход (E у exit_x) возвращает сохранённую улицу game.return_to_street();
  - лут/зомби интерьера живут в этой сцене; при повторном входе здание
    пересоздаётся (персистентность улицы — приоритет, интерьер — нет).
+
+ИСПРАВЛЕНИЕ БАГА СТЫКОВКИ ЛЕСТНИЦ (этап «прототип»):
+  раньше захват лестницы требовал |y - sy2| < 2.5, но игрок стоял на
+  платформе fy ровно (p.y = support), а стыковка наверху давала y=sy1±0.4
+  вместо точного sy1 — попадание на верхний этаж было нестабильно.
+  Теперь:
+   1) привязка p.y к платформе допускает коридор ±1.0 px (плавающий шаг);
+   2) захват лестницы проверяется ПО ОБЕМ КОНЦАМ пролёта против списка
+      всех этажей: если любой конец лестницы совпадает с текущей
+      платформой (<=1.5px) — лестница хватает;
+   3) при достижении верха пролёта ноги ставятся точно на y=sy1.
 
 Бой — заглушка: ПКМ ваншот (см. пробелы дампа 13).
 """
@@ -18,6 +31,7 @@ import random
 import pygame
 
 import config as C
+from data.levels import resolve_layout
 from scenes.scene import Scene
 from utils.camera import Camera
 from utils.lighting import apply_darkness, draw_lamp_fixture
@@ -58,11 +72,18 @@ class InteriorZombie:
 
 
 class InteriorScene(Scene):
-    def __init__(self, game, layout_name):
+    def __init__(self, game, layout_name, level=None):
         super().__init__(game, pixel=True)
         self.layout_name = layout_name
-        L = C.INTERIOR_LAYOUTS[layout_name]
+        # data-driven: сначала ищем layout в текущем уровне, потом в config
+        lvl = level if level is not None else getattr(game, "level", None)
+        L = resolve_layout(layout_name, lvl)
         self.L = L
+
+        # страховка от кривых данных: лестницы должны стыковаться с этажами
+        for (sx, sy1, sy2) in L["stairs"]:
+            assert sy1 in L["floors"] and sy2 in L["floors"], \
+                f"layout '{layout_name}': stair ({sx},{sy1},{sy2}) не стыкуется с floors {L['floors']}"
 
         self.world_w = L["width"]
         self.world_h = C.PIXEL_H
@@ -99,7 +120,7 @@ class InteriorScene(Scene):
         self.msg_t = t
 
     def floor_at(self, x, y):
-        """На какой платформе стоит точка (x,y ноги): минимальный fy >= y-eps."""
+        """На какой платформе стоит точка (x,y ноги): коридор ±1.5 px."""
         for fy in sorted(self.floors):
             if abs(y - fy) < 1.5:
                 return fy
@@ -110,6 +131,30 @@ class InteriorScene(Scene):
         for (sx, sy1, sy2) in self.stairs:
             if abs(px - sx) < 7 and sy1 - 2 <= py <= sy2 + 2:
                 return (sx, sy1, sy2)
+        return None
+
+    def grab_stair(self, want_up, want_down):
+        """
+        ЗАХВАТ ЛЕСТНИЦЫ С ПЛАТФОРМЫ (исправление бага стыковки).
+        Ищем пролёт, чей верхний (sy1) или нижний (sy2) конец совпадает с
+        текущей высотой ног (<=1.5px) — т.е. лежит на одной из платформ.
+        want_up -> нужен пролёт, ведущий ВВЕРХ (стоять на его нижнем конце);
+        want_down -> пролёт, ведущий ВНИЗ (стоять на его верхнем конце).
+        Дополнительно: если игрок стоит прямо на линии пролёта и это
+        единственная лестница рядом — разрешаем вход с любой точки
+        пролёта между этажами (страховка от дробовых значений y).
+        """
+        for (sx, sy1, sy2) in self.stairs:
+            if abs(self.player.x - sx) > 8:
+                continue
+            if want_up and abs(self.player.y - sy2) <= 1.5 and sy1 in self.floors:
+                return (sx, sy1, sy2)
+            if want_down and abs(self.player.y - sy1) <= 1.5 and sy2 in self.floors:
+                return (sx, sy1, sy2)
+            # страховка: находимся внутри пролёта (между концами) — цепляйся
+            if sy1 < self.player.y < sy2:
+                if want_up or want_down:
+                    return (sx, sy1, sy2)
         return None
 
     def near_exit(self):
@@ -187,17 +232,12 @@ class InteriorScene(Scene):
 
         stair = self.on_stair()
         if stair is None:
-            # «захват» лестницы: если стоим на платформе в начале/конце
-            # пролёта и жмём вверх/вниз — встаём на лестницу (иначе с
-            # платформы на лестницу не попасть: ноги точно на fy).
-            up0 = keys[pygame.K_w] or keys[pygame.K_UP]
-            down0 = keys[pygame.K_s] or keys[pygame.K_DOWN]
-            for (sx, sy1, sy2) in self.stairs:
-                if abs(self.player.x - sx) < 7:
-                    if up0 and abs(self.player.y - sy2) < 2.5:
-                        stair = (sx, sy1, sy2); break
-                    if down0 and abs(self.player.y - sy1) < 2.5:
-                        stair = (sx, sy1, sy2); break
+            # «захват» лестницы (ИСПРАВЛЕНО): ищем пролёт, конец которого
+            # лежит на текущей платформе — см. grab_stair(). Раньше условие
+            # |y - sy2| < 2.5 не срабатывало после точной стыковки y=sy1±0.4
+            # на промежуточных этажах, и вверх по multi-лестницам попасть
+            # было нельзя.
+            stair = self.grab_stair(want_up=up, want_down=down)
 
         sprint = bool(keys[pygame.K_LSHIFT] or keys[pygame.K_RSHIFT]) and not stair
         spd = p.speed_for(sprint)
@@ -212,10 +252,19 @@ class InteriorScene(Scene):
             if sy1 - 1 <= ny <= sy2 + 1:
                 p.y = ny
                 p.vy = 0.0
-                if p.y < sy1 + 0.4:
-                    p.y = sy1      # точная стыковка с верхней платформой
-            p.x = stair[0]
+                if up and p.y < sy1 + 0.75:
+                    p.y = float(sy1)   # ТОЧНАЯ стыковка с верхней платформой
+                elif down and p.y > sy2 - 0.75:
+                    p.y = float(sy2)   # ТОЧНАЯ стыковка с нижней платформой
+            elif ny < sy1:
+                p.y = float(sy1)       # вышли за верх — встали на этаж
+                p.vy = 0.0
+            elif ny > sy2:
+                p.y = float(sy2)       # вышли за низ — встали на этаж ниже
+                p.vy = 0.0
+            p.x = float(stair[0])
         else:
+            was_y = p.y
             p.x += vx * spd * dt
             p.x = max(5, min(self.world_w - 5, p.x))
             # спрыг с платформы вниз (проём есть только на лестницах — без прыжков)
@@ -230,11 +279,22 @@ class InteriorScene(Scene):
                         landed = fy
                         break
                 if landed is not None and p.y >= landed:
-                    p.y = landed
+                    p.y = float(landed)
                     p.vy = 0.0
             else:
-                p.y = support
-                p.vy = 0.0
+                if abs(was_y - support) <= 1.5:
+                    # шли по платформе — плавная привязка (коридор ±1.5px)
+                    p.y += (support - p.y) * min(1.0, 12.0 * dt)
+                    if abs(p.y - support) < 0.3:
+                        p.y = float(support)
+                else:
+                    # сошли с края платформы (или встали с лестницы вниз) — падаем
+                    p.vy = max(p.vy, 0.0)
+                    p.vy += C.GRAVITY * dt
+                    p.y += p.vy * dt
+                    if p.y >= support:
+                        p.y = float(support)
+                        p.vy = 0.0
 
         for z in self.zombies:
             z.update(dt, p, self)
