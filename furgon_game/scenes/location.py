@@ -39,6 +39,7 @@ from utils.hud import draw_bars, draw_ammo, draw_crosshair, draw_hurt_vignette, 
 DOOR_W = 10                 # ширина дверного проёма (px)
 HATCH_W = 12                # ширина люка (px)
 Y_TOL = 26                  # допуск совпадения ног с полом целевой комнаты
+GAP_SLACK = 48              # макс. ширина вертикальной щели между комнатами
 CELLAR_DARK = 190           # подвал темнее usual INTERIOR_DARK
 
 
@@ -173,8 +174,11 @@ class LevelScene(Scene):
         for d in self.active.spec.get("doors", []):
             tgt = self.rooms[d["to"]]
             key = self._door_key(self.active.id, tgt.id)
-            # мировой x проёма: у стены ТЕКУЩЕЙ комнаты со стороны цели
-            if d["wall"] == "right":
+            # мировой x проёма: ЯВНЫЙ "x" из данных (единые координаты мира),
+            # иначе — у стены активной комнаты со стороны цели
+            if "x" in d:
+                px = float(d["x"])
+            elif d["wall"] == "right":
                 px = self.active.x2 - 3
             else:
                 px = self.active.x + 3
@@ -204,26 +208,35 @@ class LevelScene(Scene):
                     best, bd = l, abs(p.x - l["x"])
         return best
 
+    def _room_across(self, rm, side, px):
+        """Комната-сосед за краем rm (через вертикальную щель), если связь
+        'door' открыта и x игрока попадает в её горизонтальные границы.
+        В едином мире TFS это не телепорт: камера просто переключается,
+        когда ноги переходят на пол соседней комнаты."""
+        for l in self._links():
+            if not l["open"]:
+                continue
+            tgt = l["to"]
+            if side == "right" and px > rm.x2 and \
+                    tgt.x - 2 <= px <= tgt.x2 + 2:
+                return tgt, l
+            if side == "left" and px < rm.x and \
+                    tgt.x - 2 <= px <= tgt.x2 + 2:
+                return tgt, l
+        return None
+
     def _enter_room(self, room, from_link):
-        """БЕЗ смены сцены: просто меняем активную комнату-камеру и
-        стыкуем позицию к проёму (как walkthrough в TFS)."""
+        """БЕЗ смены сцены: просто меняем активную комнату-камеру.
+        Позиция НЕ телепортируется (единый мир TFS): игрок продолжает идти
+        в тех же мировых координатах; пол целевой комнаты фиксируется,
+        т.к. двери соединяют только равновеликие по высоте этажи."""
         prev = self.active
         self.active = room
         p = self.player
         if from_link["kind"] == "door":
-            # сторона стены, через которую вошли (в координатах ПРЕДЫДУЩЕЙ комнаты)
-            mid = prev.x + prev.w / 2.0
-            exiting = room.kind == "street"
-            if exiting:
-                # выход наружу: встаём ровно у двери фасада (тот же X, та же земля)
-                dx = from_link.get("door_x")
-                p.x = float(dx) if dx is not None else float(from_link["x"])
-            elif from_link["x"] >= mid:      # прошли через ПРАВУЮ стену prev
-                p.x = room.x + DOOR_W        # внутри новой — у её ЛЕВОЙ стены
-            else:                            # через левую стену prev
-                p.x = room.x2 - DOOR_W       # внутри новой — у её ПРАВОЙ стены
-            p.y = float(room.floor_y)        # пол целевой = та же высота (двери)
+            p.y = float(room.floor_y)    # та же высота (двери горизонтальны)
         else:
+            # люк: стыкуем к мировому x проёма (лестница вертикальна)
             p.x = float(from_link["x"])
             p.y = float(room.floor_y)
         p.vy = 0.0
@@ -398,25 +411,52 @@ class LevelScene(Scene):
         p = self.player
         rm = self.active
 
-        # горизонтальное движение с коллизиями стен/закрытых дверей
+        # горизонтальное движение с коллизиями стен/закрытых дверей.
+        # Стык комнат — ВЕРТИКАЛЬНАЯ ЩЕЛЬ: у двери фасада мир имеет разрыв
+        # [street.x2 .. m_g.x] (в TFS дом стоит НАД своими комнатами и его
+        # интерьер шире проёма фасада). Пролёт щели разрешён ТОЛЬКО через
+        # открытую дверь; иначе упор в границу комнаты.
         if vx != 0:
             p.facing = vx
-            nx = p.x + vx * p.speed_for(sprint) * dt
-            blocked = False
-            if nx < rm.x + 3 or nx > rm.x2 - 3:
-                # упёрся в стену: проходимо только через ОТКРЫТУЮ дверь этой стены
-                for l in self._links():
-                    if l["kind"] == "door" and l["open"]:
-                        if (l["x"] <= rm.x + 4 and nx < rm.x + 3) or \
-                           (l["x"] >= rm.x2 - 4 and nx > rm.x2 - 3):
-                            if abs(p.y - l["to"].floor_y) < Y_TOL:
-                                self._enter_room(l["to"], dict(l, wall_side=(
-                                    "right" if l["x"] >= rm.x2 - 4 else "left")))
-                                blocked = True
-                                break
-                if not blocked:
-                    nx = max(rm.x + 3, min(rm.x2 - 3, nx))
-            p.x = nx
+            speed = p.speed_for(sprint)
+            remaining = vx * speed * dt
+            while abs(remaining) > 1e-6:
+                step = max(-3.0, min(3.0, remaining))
+                remaining -= step
+                nx = p.x + step
+                if nx < rm.x - GAP_SLACK or nx > rm.x2 + GAP_SLACK:
+                    # далеко за краем (через щель без двери) — откат к краю
+                    p.x = max(rm.x + 3, min(rm.x2 - 3, nx))
+                    break
+                if nx < rm.x or nx > rm.x2:
+                    # зона щели: дальше только через ОТКРЫТУЮ дверь этой стены
+                    can_pass = False
+                    for l in self._links():
+                        if l["kind"] != "door" or not l["open"]:
+                            continue
+                        at_right = l["x"] >= rm.x2 - DOOR_W // 2
+                        at_left = l["x"] <= rm.x + DOOR_W // 2
+                        near = abs(p.x - l["x"]) < DOOR_W + 4
+                        if near and abs(p.y - l["to"].floor_y) < Y_TOL:
+                            can_pass = True
+                            break
+                    if not can_pass:
+                        p.x = max(rm.x + 3, min(rm.x2 - 3, nx))
+                        break
+                p.x = nx
+                # пересекли край комнаты -> стыковка к соседней (без телепорта)
+                across = None
+                if p.x > rm.x2:
+                    across = self._room_across(rm, "right", p.x)
+                elif p.x < rm.x:
+                    across = self._room_across(rm, "left", p.x)
+                if across is not None:
+                    new_room, link = across
+                    self._enter_room(new_room, dict(link, wall_side=(
+                        "right" if p.x > rm.x2 else "left")))
+                    rm = new_room
+                if rm.x + 3 <= p.x <= rm.x2 - 3:
+                    break   # встали внутри новой комнаты — остаток шага не нужен
 
         p.update_stamina(dt, moving=vx != 0, sprinting=sprint)
         p.update_timers(dt, self.game.resource_manager)
